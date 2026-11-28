@@ -745,6 +745,16 @@ button.cal-cell.muted:hover {
   transform: translateX(-100%);
 }
 
+/* 同一天多场之间的停播空档：灰色块，和粉色直播段区分开 */
+.tl-gap {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.2);
+}
+
 .tl-bar {
   position: absolute;
   top: 50%;

@@ -672,17 +672,28 @@ function timelineHtml(rows, cutHour) {
       // 一天可能有多场，段与段之间的空档必须留白：
       // 原来从首场开播一路画到末场下播，会把中间几小时的间隔也涂成直播。
       const segs = (st.segments || []).slice().sort((a, b) => a.start - b.start);
-      const bars = segs
-        .map((seg) => {
-          const sp = timeAxisPos(seg.start, cutHour, r.day);
-          const ep = timeAxisPos(seg.end, cutHour, r.day);
-          const left = (Math.min(24, Math.max(0, sp)) / 24) * 100;
-          const right = (Math.min(24, Math.max(0, ep)) / 24) * 100;
-          const width = Math.max(0.6, right - left);
-          const cross = posCrossesMidnight(ep, cutHour) || isNextDay(seg.end, r.day);
-          return `<span class="tl-bar${cross ? ' cross' : ''}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></span>`;
-        })
+      const spans = segs.map((seg) => {
+        const sp = timeAxisPos(seg.start, cutHour, r.day);
+        const ep = timeAxisPos(seg.end, cutHour, r.day);
+        const left = (Math.min(24, Math.max(0, sp)) / 24) * 100;
+        const right = (Math.min(24, Math.max(0, ep)) / 24) * 100;
+        const cross = posCrossesMidnight(ep, cutHour) || isNextDay(seg.end, r.day);
+        return { left, right, width: Math.max(0.6, right - left), cross };
+      });
+      const bars = spans
+        .map(
+          (s) =>
+            `<span class="tl-bar${s.cross ? ' cross' : ''}" style="left:${s.left.toFixed(2)}%;width:${s.width.toFixed(2)}%"></span>`
+        )
         .join('');
+      // 同一天多场之间的停播空档用灰色块填满，视觉上把这一天连成一段，
+      // 但灰色明确表示「这段时间没在播」。首场前、末场后不铺灰。
+      const gap =
+        spans.length > 1
+          ? `<span class="tl-gap" style="left:${spans[0].left.toFixed(2)}%;width:${(
+              spans[spans.length - 1].right - spans[0].left
+            ).toFixed(2)}%"></span>`
+          : '';
 
       const times = segs
         .map((seg) => {
@@ -712,7 +723,7 @@ function timelineHtml(rows, cutHour) {
 
       return `<div class="tl-row" title="${escapeHtml(tip)}">
         <span class="tl-day">${r.day.slice(5)} 周${WEEK_LABELS[dowIndex(r.day)]}</span>
-        <div class="tl-track">${bars}</div>
+        <div class="tl-track">${gap}${bars}</div>
         <span class="tl-times">${times}</span>
         <span class="tl-dur">${humanDuration(st.seconds)}</span>
       </div>`;
