@@ -581,6 +581,8 @@ function buildBroadcastDays(sessions, cutHour) {
       firstStart: s.start,
       lastEnd: s.end,
       ended: true,
+      // 当天每一场的起止：时段条要按段画，不能从首场开播一路涂到末场下播
+      segments: [],
     };
     rec.seconds += s.end - s.start;
     rec.sessions += 1;
@@ -588,6 +590,7 @@ function buildBroadcastDays(sessions, cutHour) {
     rec.firstStart = Math.min(rec.firstStart, s.start);
     rec.lastEnd = Math.max(rec.lastEnd, s.end);
     rec.ended = rec.ended && s.ended;
+    rec.segments.push({ start: s.start, end: s.end });
     map.set(day, rec);
   }
   return map;
@@ -666,19 +669,51 @@ function timelineHtml(rows, cutHour) {
   const lines = active
     .map((r) => {
       const st = r.stat;
-      const sp = timeAxisPos(st.firstStart, cutHour, r.day);
-      const ep = timeAxisPos(st.lastEnd, cutHour, r.day);
-      const left = (Math.min(24, Math.max(0, sp)) / 24) * 100;
-      const right = (Math.min(24, Math.max(0, ep)) / 24) * 100;
-      const width = Math.max(0.6, right - left);
-      const endText = clockInDay(st.lastEnd);
-      const cross = posCrossesMidnight(sp, cutHour) || isNextDay(st.lastEnd, r.day);
-      const mark = cross ? CROSS_MARK : '';
-      const tip = `${fmtDay(r.day)} · ${posClock(sp, cutHour)} → ${endText}${cross ? '（+1）' : ''} · ${st.sessions} 场 · 共 ${humanDuration(st.seconds)}`;
+      // 一天可能有多场，段与段之间的空档必须留白：
+      // 原来从首场开播一路画到末场下播，会把中间几小时的间隔也涂成直播。
+      const segs = (st.segments || []).slice().sort((a, b) => a.start - b.start);
+      const bars = segs
+        .map((seg) => {
+          const sp = timeAxisPos(seg.start, cutHour, r.day);
+          const ep = timeAxisPos(seg.end, cutHour, r.day);
+          const left = (Math.min(24, Math.max(0, sp)) / 24) * 100;
+          const right = (Math.min(24, Math.max(0, ep)) / 24) * 100;
+          const width = Math.max(0.6, right - left);
+          const cross = posCrossesMidnight(ep, cutHour) || isNextDay(seg.end, r.day);
+          return `<span class="tl-bar${cross ? ' cross' : ''}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></span>`;
+        })
+        .join('');
+
+      const times = segs
+        .map((seg) => {
+          const sp = timeAxisPos(seg.start, cutHour, r.day);
+          const endText = clockInDay(seg.end, r.day);
+          const cross = posCrossesMidnight(sp, cutHour) || isNextDay(seg.end, r.day);
+          return `${posClock(sp, cutHour)}${segs.length === 1 ? ' → ' : '→'}${endText}${
+            cross ? CROSS_MARK : ''
+          }`;
+        })
+        .join(' · ');
+
+      const tip =
+        `${fmtDay(r.day)} · ${st.sessions} 场 · 共 ${humanDuration(st.seconds)}` +
+        (segs.length > 1
+          ? '\n' +
+            segs
+              .map(
+                (seg) =>
+                  `${posClock(timeAxisPos(seg.start, cutHour, r.day), cutHour)} → ${clockInDay(
+                    seg.end,
+                    r.day
+                  )}`
+              )
+              .join('\n')
+          : '');
+
       return `<div class="tl-row" title="${escapeHtml(tip)}">
         <span class="tl-day">${r.day.slice(5)} 周${WEEK_LABELS[dowIndex(r.day)]}</span>
-        <div class="tl-track"><span class="tl-bar${cross ? ' cross' : ''}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></span></div>
-        <span class="tl-times">${posClock(sp, cutHour)} → ${endText}${mark}</span>
+        <div class="tl-track">${bars}</div>
+        <span class="tl-times">${times}</span>
         <span class="tl-dur">${humanDuration(st.seconds)}</span>
       </div>`;
     })

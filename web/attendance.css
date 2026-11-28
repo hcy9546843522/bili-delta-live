@@ -768,7 +768,7 @@ button.cal-cell.muted:hover {
 }
 
 .tl-times {
-  flex: 0 0 128px;
+  flex: 0 0 196px;
   font-size: 10px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
