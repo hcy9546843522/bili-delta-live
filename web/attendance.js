@@ -646,6 +646,25 @@ function trendBar(value, max, cls, tip, label) {
  * 改成每天一行、横轴 24 小时的时段条：条左端 = 开播，右端 = 下播，
  * 长度就是当天播了多久，行尾再写一遍精确时刻和时长。
  */
+/**
+ * 合并重叠或间隔很小的场次。
+ * 一天几百场（反复开播/下播或采集抖动）时，原样画会造成密集噪点，
+ * 行尾也会拼出几百段时刻。5 分钟以内的间隔视为连续直播，超过的保留空档。
+ */
+function mergeSegments(segs, toleranceSec = 300) {
+  const sorted = segs.slice().sort((a, b) => a.start - b.start);
+  const out = [];
+  for (const s of sorted) {
+    const last = out[out.length - 1];
+    if (last && s.start <= last.end + toleranceSec) {
+      last.end = Math.max(last.end, s.end);
+    } else {
+      out.push({ start: s.start, end: s.end });
+    }
+  }
+  return out;
+}
+
 function timelineHtml(rows, cutHour) {
   // 只列有直播的直播日；停播日不占行，否则 90 天会拉成一屏空白
   const active = rows.filter((r) => r.stat).sort((a, b) => (a.day < b.day ? 1 : -1));
@@ -669,9 +688,16 @@ function timelineHtml(rows, cutHour) {
   const lines = active
     .map((r) => {
       const st = r.stat;
-      // 一天可能有多场，段与段之间的空档必须留白：
-      // 原来从首场开播一路画到末场下播，会把中间几小时的间隔也涂成直播。
-      const segs = (st.segments || []).slice().sort((a, b) => a.start - b.start);
+      const raw = (st.segments || []).slice().sort((a, b) => a.start - b.start);
+      if (!raw.length) raw.push({ start: st.firstStart, end: st.lastEnd });
+
+      // 图形按合并后的连续区间画，行尾只写首末和真实场次数：
+      // 218 场逐段列出来会把时刻列撑爆，看起来像乱码。
+      const segs = mergeSegments(raw);
+      const count = raw.length;
+      const first = raw[0];
+      const last = raw[raw.length - 1];
+
       const spans = segs.map((seg) => {
         const sp = timeAxisPos(seg.start, cutHour, r.day);
         const ep = timeAxisPos(seg.end, cutHour, r.day);
@@ -695,30 +721,33 @@ function timelineHtml(rows, cutHour) {
             ).toFixed(2)}%"></span>`
           : '';
 
-      const times = segs
-        .map((seg) => {
-          const sp = timeAxisPos(seg.start, cutHour, r.day);
-          const endText = clockInDay(seg.end, r.day);
-          const cross = posCrossesMidnight(sp, cutHour) || isNextDay(seg.end, r.day);
-          return `${posClock(sp, cutHour)}${segs.length === 1 ? ' → ' : '→'}${endText}${
-            cross ? CROSS_MARK : ''
-          }`;
-        })
-        .join(' · ');
+      const firstSp = timeAxisPos(first.start, cutHour, r.day);
+      const firstCross =
+        posCrossesMidnight(firstSp, cutHour) || isNextDay(first.end, r.day);
+      const lastSp = timeAxisPos(last.start, cutHour, r.day);
+      const lastCross =
+        posCrossesMidnight(lastSp, cutHour) || isNextDay(last.end, r.day);
 
+      const times =
+        count === 1
+          ? `${posClock(firstSp, cutHour)} → ${clockInDay(first.end, r.day)}${
+              firstCross ? CROSS_MARK : ''
+            }`
+          : `${posClock(firstSp, cutHour)} → ${clockInDay(last.end, r.day)}${
+              lastCross ? CROSS_MARK : ''
+            } · ${count} 场`;
+
+      const tipLines = raw.slice(0, 8).map((seg) => {
+        const sp = timeAxisPos(seg.start, cutHour, r.day);
+        const cross = posCrossesMidnight(sp, cutHour) || isNextDay(seg.end, r.day);
+        return `${posClock(sp, cutHour)} → ${clockInDay(seg.end, r.day)}${
+          cross ? '（+1）' : ''
+        }`;
+      });
       const tip =
-        `${fmtDay(r.day)} · ${st.sessions} 场 · 共 ${humanDuration(st.seconds)}` +
-        (segs.length > 1
-          ? '\n' +
-            segs
-              .map(
-                (seg) =>
-                  `${posClock(timeAxisPos(seg.start, cutHour, r.day), cutHour)} → ${clockInDay(
-                    seg.end,
-                    r.day
-                  )}`
-              )
-              .join('\n')
+        `${fmtDay(r.day)} · ${count} 场 · 共 ${humanDuration(st.seconds)}` +
+        (count > 1
+          ? '\n' + tipLines.join('\n') + (count > 8 ? `\n…共 ${count} 场` : '')
           : '');
 
       return `<div class="tl-row" title="${escapeHtml(tip)}">
