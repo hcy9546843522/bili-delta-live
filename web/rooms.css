@@ -360,3 +360,124 @@ td.dur-cell.fresh {
     max-height: 620px;
   }
 }
+
+/* ---------------------------------------------------- 紧凑布局：把高度让给表格 */
+
+/*
+ * 顶部栏、面板头、高频词条、分页条各压掉几像素，
+ * 累积起来能给表格多让出约 100px 高度；
+ * 再缩小封面缩略图和单元格内边距，一屏能多看好几行。
+ */
+
+body.rooms-page header {
+  margin-bottom: 8px;
+}
+
+body.rooms-page .header-inner {
+  padding: 5px 12px;
+  gap: 8px;
+}
+
+body.rooms-page .tab {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+body.rooms-page #source-info {
+  margin: 0 0 4px !important;
+  font-size: 11px;
+}
+
+/* 面板头：说明文字已在来源行里有，直接省掉，保证工具栏一行放下 */
+body.rooms-page #rooms-panel .panel-head {
+  padding: 5px 10px;
+  gap: 6px;
+}
+
+body.rooms-page #rooms-panel .panel-head h2 {
+  font-size: 13px;
+}
+
+body.rooms-page #rooms-panel .panel-head .hint {
+  display: none;
+}
+
+body.rooms-page #rooms-panel .table-tools {
+  gap: 6px;
+}
+
+body.rooms-page #rooms-panel .table-tools input[type='search'] {
+  width: 220px;
+  flex: 0 1 220px;
+  min-width: 140px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+body.rooms-page #rooms-panel .table-tools .field {
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+body.rooms-page #rooms-panel .table-tools select {
+  padding: 3px 5px;
+  font-size: 11.5px;
+}
+
+body.rooms-page #rooms-panel .table-tools button {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* 高频词折叠条 */
+body.rooms-page .kw-bar.collapsed {
+  padding: 3px 10px 4px;
+}
+
+body.rooms-page .kw-bar-head {
+  gap: 6px;
+}
+
+body.rooms-page .kw-bar-head .kw-title {
+  font-size: 11px;
+}
+
+body.rooms-page .kw-bar-head .field {
+  gap: 4px;
+  font-size: 11px;
+}
+
+body.rooms-page .kw-bar-head select {
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
+/* 底部状态条 */
+body.rooms-page #rooms-panel .pager {
+  padding: 3px 10px 5px;
+  font-size: 11px;
+}
+
+/* 表格：压缩行高与封面缩略图，让一屏显示更多行 */
+body.rooms-page #rooms-table thead th {
+  padding: 5px 8px;
+}
+
+body.rooms-page #rooms-table tbody td {
+  padding: 4px 8px;
+}
+
+body.rooms-page .room-cover {
+  width: 48px;
+  height: 27px;
+  border-radius: 4px;
+}
+
+body.rooms-page .avatar {
+  width: 22px;
+  height: 22px;
+}
+
+body.rooms-page td.uname {
+  font-size: 12px;
+}
