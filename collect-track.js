@@ -238,7 +238,10 @@ async function discover(database, opts) {
   let newStreamers = 0;
   const newUids = [];
   if (!opts.dryRun) {
-    database.exec('BEGIN');
+    // WAL 下必须用 BEGIN IMMEDIATE：默认的 BEGIN(DEFERRED) 先读后写，
+    // 若另一进程在期间提交过，写入会直接报 SQLITE_BUSY_SNAPSHOT，
+    // busy_timeout 不会重试（实测 errcode 517、等待 0ms）。
+    database.exec('BEGIN IMMEDIATE');
     try {
       for (const r of seen.values()) {
         const isNew = db.upsertStreamer(database, {
@@ -349,7 +352,7 @@ function importFromSnapshot(database, file, opts = {}) {
   let newStreamers = 0;
   let skipped = 0;
 
-  if (!opts.dryRun) database.exec('BEGIN');
+  if (!opts.dryRun) database.exec('BEGIN IMMEDIATE');
   try {
     for (const r of rooms) {
       const uid = Number(r.uid);
@@ -478,7 +481,8 @@ async function track(database, opts) {
 
     const t = now();
 
-    if (!opts.dryRun) database.exec('BEGIN');
+    // 每批一个短事务；同样用 IMMEDIATE，避免与 radar 并发时提交阶段快照冲突
+    if (!opts.dryRun) database.exec('BEGIN IMMEDIATE');
     try {
       for (const uid of chunk) {
         const st = status.get(Number(uid));
@@ -607,7 +611,7 @@ async function track(database, opts) {
 function applyLiveStatus(database, uids, statusMap, { t, dryRun, refreshProfile = false }) {
   const out = { live: 0, newSessions: 0, closed: 0, skipped: 0, hitUids: [] };
 
-  if (!dryRun) database.exec('BEGIN');
+  if (!dryRun) database.exec('BEGIN IMMEDIATE');
   try {
     for (const uid of uids) {
       const st = statusMap.get(Number(uid));
@@ -927,24 +931,38 @@ async function radar(database, opts) {
     console.error(`\n[失败] ${err.message}`);
     process.exitCode = 1;
   } finally {
+    // 失败路径可能残留一个未结束的事务（ROLLBACK 自己也可能因锁失败），
+    // 先无条件尝试回滚；没有事务时 SQLite 会报错，忽略即可。
+    // 不回滚的话，后面的运行记录 UPDATE 会继续在旧事务里撞 517。
+    try { database.exec('ROLLBACK'); } catch {}
     if (runId !== null) {
-      database
-        .prepare(
-          `UPDATE collect_runs
-              SET finished_at = ?, pool_size = ?, live_count = ?,
-                  new_streamers = ?, new_sessions = ?, requests = ?, status = ?
-            WHERE id = ?`
-        )
-        .run(
-          now(),
-          result.pool,
-          result.live,
-          result.newStreamers,
-          result.newSessions,
-          result.requests,
-          status,
-          runId
-        );
+      // 收尾写运行记录时，另一轮采集可能正持有写锁。BEGIN IMMEDIATE + busy_timeout
+      // 之后已很少见，但仍留一次重试：不能因为写记录失败把整轮任务标成 error。
+      const upd = database.prepare(
+        `UPDATE collect_runs
+            SET finished_at = ?, pool_size = ?, live_count = ?,
+                new_streamers = ?, new_sessions = ?, requests = ?, status = ?
+          WHERE id = ?`
+      );
+      let saved = false;
+      for (let attempt = 1; attempt <= 3 && !saved; attempt++) {
+        try {
+          upd.run(
+            now(),
+            result.pool,
+            result.live,
+            result.newStreamers,
+            result.newSessions,
+            result.requests,
+            status,
+            runId
+          );
+          saved = true;
+        } catch (err) {
+          if (attempt === 3) console.error(`[警告] 运行记录写入失败：${err.message}`);
+          else await bili.sleep(1000);
+        }
+      }
     }
 
     if (!opts.dryRun) {
