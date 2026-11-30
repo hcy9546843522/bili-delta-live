@@ -481,3 +481,62 @@ body.rooms-page .avatar {
 body.rooms-page td.uname {
   font-size: 12px;
 }
+
+/* ---------------------------------------- 固定列宽：排序时列宽不跟着内容跳 */
+
+/*
+ * 默认 table-layout:auto 会按当前行内容重算列宽，
+ * 切换排序后各列内容长度变了，分区列就会忽宽忽窄。
+ * 改成 fixed 并按列固定宽度后，列宽只由表头决定。
+ * 内容放不下的列用省略号，完整内容在 title 里。
+ */
+body.rooms-page #rooms-table {
+  table-layout: fixed;
+}
+
+body.rooms-page #rooms-table th:nth-child(1) {
+  width: 44px;
+}
+
+body.rooms-page #rooms-table th:nth-child(2) {
+  width: 64px;
+}
+
+body.rooms-page #rooms-table th:nth-child(3) {
+  width: 180px;
+}
+
+body.rooms-page #rooms-table th:nth-child(4) {
+  width: 110px;
+}
+
+/* 分区：容纳「三角洲行动 → 英雄联盟」+ 徽标；再长就省略 */
+body.rooms-page #rooms-table th:nth-child(5) {
+  width: 200px;
+}
+
+body.rooms-page #rooms-table th:nth-child(6) {
+  width: 100px;
+}
+
+body.rooms-page #rooms-table th:nth-child(7) {
+  width: 90px;
+}
+
+body.rooms-page #rooms-table th:nth-child(8) {
+  width: 100px;
+}
+
+body.rooms-page #rooms-table th:nth-child(9) {
+  width: 110px;
+}
+
+/* 标题列吃掉剩余宽度 */
+
+body.rooms-page #rooms-table td.uname,
+body.rooms-page #rooms-table td.area-cell,
+body.rooms-page #rooms-table td.title-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
