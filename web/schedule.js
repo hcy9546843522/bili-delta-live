@@ -627,16 +627,21 @@ async function save() {
 function buildTrackConfirmText() {
   const st = state.status || {};
   const pool = Number(st.poolSize) || 0;
-  const BATCH = 150; // 与 lib/bili.js 的 BATCH_LIMIT 保持一致
+  /*
+   * 必须与 lib/bili.js 的 BATCH_LIMIT 手动保持一致（浏览器里拿不到后端常量，
+   * 也没有构建步骤把这个值注入进来）。否则确认框会把批次数和耗时估错——
+   * 用户是在按这个数字决定要不要发这波请求。
+   */
+  const BATCH = 150;
   const batches = Math.max(1, Math.ceil(pool / BATCH));
-  // 每批之间要等 trackBatchDelay（默认 1500ms），加上单次请求耗时，约 2.5 秒/批
-  const delayMs = Number(($('#track-batch-delay') || {}).value) || 1500;
+  // 每批之间要等 trackBatchDelay（默认 3000ms），加上单次请求耗时，约 4 秒/批
+  const delayMs = Number(($('#track-batch-delay') || {}).value) || 3000;
   const seconds = Math.round((batches * (delayMs + 1000)) / 1000);
 
   return (
     `「立即 track 一次」会绕过分层，全量核对池中所有主播的实时状态：\n\n` +
     `  · 主播池：${pool.toLocaleString()} 人\n` +
-    `  · 请求量：约 ${batches} 批（每批 150 人）\n` +
+    `  · 请求量：约 ${batches} 批（每批 ${BATCH} 人）\n` +
     `  · 预计耗时：约 ${seconds} 秒\n\n` +
     `这会真实访问 B 站接口。如果你只是想看看自动调度跑得怎么样，\n` +
     `不必手动触发——自动采集会按分层节奏自己跑。\n\n` +

@@ -32,7 +32,7 @@ const DEFAULTS = {
   maxPages: 100,
   minDelay: 2000,
   maxDelay: 3500,
-  batchDelay: 1500,
+  batchDelay: 3000,
   quiet: false,
   dryRun: false,
   importFile: null,
@@ -42,6 +42,8 @@ const DEFAULTS = {
   radarPages: 2,
   radarPageSize: 50,
   radarAreaId: 878,
+  // radar 的库内滞后复核：超过这么多分钟没被观测的未结束场次，主动点名查一次
+  staleAuditMinutes: 20,
 };
 
 function parseArgs(argv) {
@@ -286,8 +288,20 @@ async function discover(database, opts) {
   let liveNew = 0;
   let statusRequests = 0;
   if (newUids.length) {
-    log(opts, `  [discover] 为 ${newUids.length} 个新主播补查状态，落场次`);
-    for (let i = 0; i < newUids.length; i += bili.BATCH_LIMIT) {
+    /*
+     * 冷却期内不补状态。discover 一天只跑一次，影响很小；但一旦撞上冷却窗口
+     * 还硬发请求，就又是一次「给滑动窗口续期」。
+     */
+    const cdUntilD = opts.dryRun ? 0 : db.readStatusCooldown(database);
+    if (cdUntilD > now()) {
+      console.error(
+        `[冷却] status 接口冷却中（还有 ${Math.ceil((cdUntilD - now()) / 60)} 分钟），` +
+          `discover 跳过为 ${newUids.length} 个新主播补状态（场次留给 track）。`
+      );
+    } else {
+      log(opts, `  [discover] 为 ${newUids.length} 个新主播补查状态，落场次`);
+    }
+    for (let i = 0; i < newUids.length && cdUntilD <= now(); i += bili.BATCH_LIMIT) {
       const chunk = newUids.slice(i, i + bili.BATCH_LIMIT);
       const batchNo = Math.floor(i / bili.BATCH_LIMIT) + 1;
       const totalBatch = Math.ceil(newUids.length / bili.BATCH_LIMIT);
@@ -300,6 +314,7 @@ async function discover(database, opts) {
           // 限流立刻停：这一步是「顺手补全」，不值得为它冒风控风险。
           // 已落库的主播不受影响，只是场次要等 track 补。
           console.error(`[限流] discover 补场次第 ${batchNo} 批被限流，停止补全。`);
+          armCooldown(database, opts, `discover 补场次第 ${batchNo} 批`);
           rateLimited = true;
           break;
         }
@@ -395,6 +410,26 @@ function importFromSnapshot(database, file, opts = {}) {
  *   - live_status≠1 → 关闭该主播所有未结束场次
  *   - live_time=0 但 live_status=1 异常情况 → 跳过，避免建出脏场次
  */
+/**
+ * 撞到 412/429 时的统一处理：把 status 接口的全局冷却推后。
+ *
+ * 注意只冷却 `get_status_info_by_uids`，不冷却 `getRoomList`——实测 412 精确
+ * 针对前者，后者同一时刻返回 200。所以 radar 的扫榜、discover 的翻页都可以
+ * 照常进行，只有「按 uid 查状态」这一步必须停。
+ *
+ * @returns {number} 冷却截止时间（unix 秒）；dry-run 时返回 0 且不落库
+ */
+function armCooldown(database, opts, where) {
+  if (opts.dryRun) return 0;
+  const until = db.armStatusCooldown(database);
+  const mins = Math.max(1, Math.ceil((until - now()) / 60));
+  console.error(
+    `[冷却] ${where} 撞到限流，status 接口全局冷却 ${mins} 分钟` +
+      `（至 ${new Date(until * 1000).toLocaleString('zh-CN')}），期间所有进程不再查状态。`
+  );
+  return until;
+}
+
 async function track(database, opts) {
   // 分层：只查「到期」的层。池子只增不减，全量查会让请求量随规模线性膨胀。
   let plan;
@@ -429,22 +464,74 @@ async function track(database, opts) {
     };
   }
 
+  /*
+   * status 接口冷却检查。
+   *
+   * 这一层必须独立于上面的「分层」：分层只决定「查哪些人」，冷却决定
+   * 「此时能不能查任何人」。412 期间发出去的每一批都是在给滑动窗口续期，
+   * 所以冷却期内整轮直接返回，一个请求都不发。
+   *
+   * 结果带上 cooldownUntil，前端与运行记录据此显示「本轮因冷却跳过」，
+   * 而不是误显示成「查了 0 人」。
+   */
+  if (!opts.dryRun) {
+    const cooldownUntil = db.readStatusCooldown(database);
+    if (cooldownUntil > now()) {
+      const waitMin = Math.ceil((cooldownUntil - now()) / 60);
+      console.error(
+        `[冷却] status 接口仍在冷却，还有 ${waitMin} 分钟。本轮 track 不发任何请求。`
+      );
+      return {
+        pool: plan.total,
+        poolTotal: plan.total,
+        tiers: plan.tiers,
+        live: 0,
+        newSessions: 0,
+        newStreamers: 0,
+        closed: 0,
+        requests: 0,
+        skipped: 0,
+        rateLimited: false,
+        idle: true,
+        cooldownUntil,
+      };
+    }
+  }
+
+  /*
+   * 从上次中断的位置接着查（环形轮转）。
+   *
+   * planTrackPool 每次返回的数组顺序是稳定的，而下面的循环固定从下标 0 开始，
+   * 于是「每轮都只跑完前 N 批就被告警打断」时，池子后 3/4 永远轮不到。
+   * 12-02 的漏采就是这么发生的：热层 14408 人、排在第 45 批的主播，
+   * 每轮都在轮到他之前就断了，整整 6 小时的直播没记进库。
+   *
+   * 游标存在 meta 里（跨进程、跨重启），按 pool.length 取模，池子规模变化
+   * 也不会越界。完整跑完时游标自然会绕一圈回到起点。
+   */
+  const cursorStart = pool.length > 1 ? db.readTrackCursor(database) % pool.length : 0;
+  const rotated =
+    cursorStart > 0 ? pool.slice(cursorStart).concat(pool.slice(0, cursorStart)) : pool;
+  if (cursorStart > 0) {
+    log(opts, `  [track] 从游标 ${cursorStart}/${pool.length} 处接续（上一轮没查完）`);
+  }
+
   const tierNote = plan.chosenTiers
     ? `（${plan.chosenTiers.map((id) => `${plan.tiers[id].label} ${plan.tiers[id].total}`).join(' / ')}）`
     : '';
   log(
     opts,
-    `  [track] 池中 ${plan.total} 个主播，本轮查 ${pool.length} 个${tierNote}，` +
-      `分 ${Math.ceil(pool.length / bili.BATCH_LIMIT)} 批`
+    `  [track] 池中 ${plan.total} 个主播，本轮查 ${rotated.length} 个${tierNote}，` +
+      `分 ${Math.ceil(rotated.length / bili.BATCH_LIMIT)} 批`
   );
 
-  const totalBatches = Math.ceil(pool.length / bili.BATCH_LIMIT);
+  const totalBatches = Math.ceil(rotated.length / bili.BATCH_LIMIT);
   emitProgress(opts, {
     kind: 'track',
     phase: 'start',
     done: 0,
     total: totalBatches,
-    pool: pool.length,
+    pool: rotated.length,
     live: 0,
     newSessions: 0,
   });
@@ -459,9 +546,11 @@ async function track(database, opts) {
   // 导致前端永远显示「新增 0 人」——那不是没发现新人，是根本没统计。
   let newStreamers = 0;
   let rateLimited = false;
+  // 被限流打断时停在 rotated 的哪个下标（-1 表示跑完了）
+  let rateLimitStopAt = -1;
 
-  for (let i = 0; i < pool.length; i += bili.BATCH_LIMIT) {
-    const chunk = pool.slice(i, i + bili.BATCH_LIMIT);
+  for (let i = 0; i < rotated.length; i += bili.BATCH_LIMIT) {
+    const chunk = rotated.slice(i, i + bili.BATCH_LIMIT);
     const batchNo = Math.floor(i / bili.BATCH_LIMIT) + 1;
 
     let status;
@@ -472,7 +561,9 @@ async function track(database, opts) {
       if (err.rateLimited) {
         // 同 discover：quiet 模式下 log() 会静默，必须走 stderr 留下证据
         console.error(`[限流] 第 ${batchNo} 批被限流，停止。已完成 ${batchNo - 1}/${totalBatches} 批。`);
+        armCooldown(database, opts, `track 第 ${batchNo} 批`);
         rateLimited = true;
+        rateLimitStopAt = i; // 记住断点，供下面的游标推进
         break;
       }
       console.warn(`[警告] 第 ${batchNo} 批失败：${err.message}`);
@@ -550,7 +641,7 @@ async function track(database, opts) {
       closed,
     });
 
-    if (i + bili.BATCH_LIMIT < pool.length) {
+    if (i + bili.BATCH_LIMIT < rotated.length) {
       await bili.sleep(opts.batchDelay);
     }
   }
@@ -559,6 +650,40 @@ async function track(database, opts) {
   // 否则被限流的那次会让整层以为查过了，白白等一个周期。
   if (!rateLimited && !opts.dryRun && plan.chosenTiers) {
     db.saveTierLastRuns(database, plan.chosenTiers, now());
+  }
+
+  /*
+   * 推进轮转游标：这一轮停在哪里，下一轮就从哪里接着查。
+   * 这是「限流只能跑完前 1/4 时，后 3/4 也能被覆盖」的唯一保证。
+   */
+  if (!opts.dryRun) {
+    if (rateLimited && rateLimitStopAt >= 0) {
+      db.saveTrackCursor(database, (cursorStart + rateLimitStopAt) % Math.max(1, pool.length));
+    } else if (!rateLimited && cursorStart > 0) {
+      // 完整跑完一整圈，游标归位，下轮重新从池头开始
+      db.saveTrackCursor(database, 0);
+    }
+  }
+
+  /*
+   * 限流退避：连续被限流时指数拉长等待窗口，避免按原节奏继续撞配额。
+   * 退避窗口由主流程开头检查（见 runModeGuard），到期前直接跳过。
+   */
+  if (!opts.dryRun) {
+    if (rateLimited) {
+      const prev = db.readRateBackoff(database);
+      const consecutive = prev.consecutive + 1;
+      const wait = db.rateBackoffSeconds(consecutive);
+      db.saveRateBackoff(database, { consecutive, until: now() + wait });
+      console.error(
+        `[退避] 连续第 ${consecutive} 次被限流，接下来 ${Math.round(wait / 60)} 分钟不再发起请求。`
+      );
+    } else {
+      const prev = db.readRateBackoff(database);
+      if (prev.consecutive > 0 || prev.until > 0) {
+        db.saveRateBackoff(database, { consecutive: 0, until: 0 });
+      }
+    }
   }
 
   emitProgress(opts, {
@@ -697,6 +822,19 @@ async function radar(database, opts) {
   const pageSize = Math.max(1, Math.min(Number(opts.radarPageSize) || 50, 50));
   const areaId = Number(opts.radarAreaId) || 878;
 
+  /*
+   * status 接口冷却期内，radar **照常扫榜**，但绝不再调 get_status_info_by_uids。
+   *
+   * 这是整套冷却机制能不能生效的关键：radar 每 5 分钟一轮，若冷却期内还去补状态，
+   * 每次调用都在给滑动窗口续期，冷却就永远到不了期 —— 12-02 13:49 起连续 16 小时
+   * 解不了封，正是这个形状（近 24h 最大静默只有 6 分钟）。
+   *
+   * 扫榜本身不受影响：412 精确针对 status 接口，同一时刻 getRoomList 返回 200。
+   * 所以冷却期只是「拿不到 live_time、落不了场次」，榜单发现能力不丢。
+   */
+  const cdUntil = opts.dryRun ? 0 : db.readStatusCooldown(database);
+  const coolingDown = cdUntil > now();
+
   // 榜上所有房间，按 uid 去重（相邻两页会有重叠，实测常见）
   const rooms = new Map();
   let requests = 0;
@@ -762,6 +900,25 @@ async function radar(database, opts) {
   }
 
   // 补状态：榜单没有 live_time，必须再查一次才能落场次
+  if (coolingDown) {
+    console.error(
+      `[冷却] status 接口冷却中（还有 ${Math.ceil((cdUntil - now()) / 60)} 分钟），` +
+        `radar 本轮只扫榜、不补状态，落不了场次。`
+    );
+    return {
+      scanned: scanned.length,
+      known: targets.length,
+      live: 0,
+      newSessions: 0,
+      closed: 0,
+      requests,
+      skipped: targets.length,
+      rateLimited,
+      stopReason,
+      cooldownUntil: cdUntil,
+    };
+  }
+
   let status;
   try {
     status = await bili.fetchStatusByUids(targets);
@@ -769,6 +926,7 @@ async function radar(database, opts) {
   } catch (err) {
     if (err.rateLimited) {
       console.error('[限流] radar 状态查询被限流，本轮放弃。');
+      armCooldown(database, opts, 'radar 状态查询');
       rateLimited = true;
     } else {
       console.warn(`[警告] radar 状态查询失败：${err.message}`);
@@ -793,13 +951,114 @@ async function radar(database, opts) {
     // 复播的人很可能改过名或换过封面，顺手刷新
     refreshProfile: true,
   });
-  const { live, newSessions, closed, skipped } = applied;
+  const { live, newSessions, closed } = applied;
+  let skipped = applied.skipped;
 
   log(
     opts,
     `  [radar] 扫 ${pages} 页 ${scanned.length} 个房间，池内 ${targets.length}，` +
       `在播 ${live}，新场次 ${newSessions}`
   );
+
+  /* -------------------------------------------------- 库内滞后场次复核 */
+
+  /*
+   * 为什么单靠扫榜不够（12-02 漏采的第二个根因）：
+   * 榜单按开播时间倒序，只覆盖最近十几分钟新开播的人。一个早于窗口开播、
+   * 又恰好被 track 漏掉的主播，radar 结构上永远看不见他 —— 那天主播 15:34
+   * 开播，16:00 后早已掉出前 100 名，而 track 因限流每轮都在轮到他之前就断了。
+   *
+   * 这里换个方向：不看榜单，直接看库。凡是 `ended=0` 但很久没被观测的场次，
+   * 都按 uid 直接点名复核一次。
+   *
+   * 与上面扫榜的关键区别（不能混为一谈）：
+   *   · 扫榜时「榜上没有某人」绝不代表他下播了 —— 所以 applyLiveStatus 只处理
+   *     确认在播的人，绝不收尾。
+   *   · 这里是**主动点名查**的 uid，接口明确回 live_status=0 就是确认下播，
+   *     可以收尾。否则这些幽灵场次会永远挂在「在播」列表里。
+   */
+  const auditMaxAge = Math.max(5, Number(opts.staleAuditMinutes) || 20) * 60;
+  const stale = db.planStaleAudit(database, t, {
+    maxAgeSec: auditMaxAge,
+    limit: bili.BATCH_LIMIT,
+  });
+
+  let audited = 0;
+  let auditClosed = 0;
+  let auditLive = 0;
+
+  if (stale.uids.length) {
+    let auditStatus = null;
+    try {
+      auditStatus = await bili.fetchStatusByUids(stale.uids);
+      requests++;
+    } catch (err) {
+      if (err.rateLimited) {
+        console.error('[限流] radar 滞后复核被限流，本轮放弃复核。');
+        armCooldown(database, opts, 'radar 滞后复核');
+        rateLimited = true;
+      } else {
+        console.warn(`[警告] radar 滞后复核失败：${err.message}`);
+      }
+    }
+
+    if (auditStatus) {
+      audited = stale.uids.length;
+      const noAnswer = []; // 接口没返回的 uid：不能让它们卡住队首
+      if (!opts.dryRun) database.exec('BEGIN IMMEDIATE');
+      try {
+        for (const uid of stale.uids) {
+          const st = auditStatus.get(Number(uid));
+          // 接口没返回这个 UID：不臆测，跳过（不能当成下播）
+          if (!st) {
+            skipped++;
+            noAnswer.push(uid);
+            continue;
+          }
+          if (st.live_status === 1 && st.live_time > 0) {
+            auditLive++;
+            if (!opts.dryRun) {
+              // 确认还在播：刷新 last_observed_at，场次自然离开滞后集合
+              db.recordLive(database, {
+                uid,
+                liveTime: st.live_time,
+                title: st.title,
+                cover: st.cover,
+                areaId: st.area_id,
+                areaName: st.area_name,
+                online: st.online,
+                now: t,
+              });
+            }
+          } else if (!opts.dryRun) {
+            // 主动点名查证为不在播 → 收尾。这是唯一允许 radar 收尾的场景。
+            auditClosed += db.closeOpenSessions(database, uid);
+          }
+        }
+        if (!opts.dryRun) {
+          /*
+           * 查不到状态的人暂时挪出队列（1 小时后重新有资格）。
+           * 不这么做的话，这些 uid 的 last_observed_at 永远不会前进，
+           * 每轮都排在最前、每轮都被重复查，后面的人永远轮不到 ——
+           * 就是原 bug 的形状又换了个地方出现。
+           */
+          if (noAnswer.length) db.markAuditSkip(database, noAnswer, t + 3600, t);
+          database.exec('COMMIT');
+        }
+      } catch (err) {
+        if (!opts.dryRun) database.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  }
+
+  if (audited) {
+    log(
+      opts,
+      `  [radar] 滞后复核 ${audited} 人（最久 ${Math.round((t - stale.oldest) / 60)} 分钟未观测）：` +
+        `在播 ${auditLive}，收尾 ${auditClosed}`
+    );
+  }
 
   emitProgress(opts, {
     kind: 'radar',
@@ -810,6 +1069,8 @@ async function radar(database, opts) {
     known: targets.length,
     live,
     newSessions,
+    audited,
+    auditClosed,
   });
 
   return {
@@ -817,11 +1078,15 @@ async function radar(database, opts) {
     known: targets.length,
     live,
     newSessions,
-    closed,
+    closed: closed + auditClosed,
     requests,
     skipped,
     rateLimited,
     stopReason,
+    // 滞后复核（库内久未观测的场次）的产出，与扫榜是两条独立的路
+    audited,
+    auditLive,
+    auditClosed,
     // 复播名单落日志：这是「冰层主播回来了」的直接证据，排查漏采时最有用
     hitUids: applied.hitUids.slice(0, 50),
   };
@@ -849,8 +1114,37 @@ async function radar(database, opts) {
   let result = { pool: 0, live: 0, newStreamers: 0, newSessions: 0, closed: 0, requests: 0, skipped: 0 };
   let status = 'ok';
 
+  /*
+   * 退避窗口检查：连续被限流后，在退避期结束前直接不发请求。
+   *
+   * 这必须是**进程级**的检查而不是调度级：cron 与内置调度器都会按时启动本脚本，
+   * 如果不在这里拦住，退避就只是写进 meta 的一句空话，请求照样按时撞上去。
+   *
+   * 踩过的坑（2026-12-03 修）：这里以前只把 status 设成 'backoff'，**没有真的
+   * 跳过执行** —— 后面的 try 块照样跑，请求照发。于是退避在 12-02~12-03 的
+   * 连续限流期间完全没起作用，每一轮都在给风控窗口续期。现在用 skipRun 把
+   * 三个采集分支全部关掉，只留 finally 去写运行记录。
+   *
+   * radar 不参与这个退避：它是分钟级的轻量任务，且是发现复播的主力，
+   * 全停会让新开播的人彻底没人记录。radar 的 status 调用由**接口级冷却**看住
+   * （见下方 status.cooldown_until），扫榜不受影响。
+   */
+  const backoff = opts.dryRun || opts.mode === 'radar' ? { until: 0 } : db.readRateBackoff(database);
+  const skipRun = backoff.until > now();
+  if (skipRun) {
+    const waitMin = Math.ceil((backoff.until - now()) / 60);
+    console.error(
+      `[退避] 连续限流后仍在退避窗口内，还有 ${waitMin} 分钟。本轮 ${opts.mode} 跳过，不发任何请求。`
+    );
+    status = 'backoff';
+    result.backoffUntil = backoff.until;
+  }
+
   try {
-    if (opts.importFile) {
+    if (skipRun) {
+      // 退避窗口内：不碰任何采集分支，直接落到 finally 去写「本轮跳过」的运行记录
+      log(opts, '  退避窗口内，本轮不采集。');
+    } else if (opts.importFile) {
       log(opts, `▶ import：从 ${opts.importFile} 导入主播（不发请求）`);
       const im = importFromSnapshot(database, opts.importFile, opts);
       log(
@@ -925,6 +1219,9 @@ async function radar(database, opts) {
       // 让趋势图（只取 status='ok'）跳过这个点。auto 模式下若 discover
       // 真的跑过，则保持 ok——那次确实干了活。
       else if (t.idle && opts.mode === 'track') status = 'idle';
+      // 因 status 接口冷却而整轮跳过：也要留下 cooldownUntil，
+      // 否则页面只会看到「查了 0 人」，误以为采集正常但池子空了。
+      if (t.cooldownUntil) result.cooldownUntil = t.cooldownUntil;
     }
   } catch (err) {
     status = 'error';
