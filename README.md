@@ -164,7 +164,7 @@ node collect-track.js --mode track --dry-run             # 只看统计，不写
 | 参数 | 说明 |
 | --- | --- |
 | `--db FILE` | 数据库路径，默认 `./data/live.sqlite` |
-| `--batch-delay MS` | 每批请求间隔，默认 1500 |
+| `--batch-delay MS` | 每批请求间隔，默认 3000 |
 | `--delay MS` | discover 翻页间隔，默认 2000~3500 随机 |
 | `--quiet` | 安静模式，只输出一行 JSON 汇总 |
 
@@ -175,9 +175,14 @@ node collect-track.js --mode track --dry-run             # 只看统计，不写
 | 模式 | 请求数 | 建议频率 |
 | --- | --- | --- |
 | `discover` | ~75 次（全量翻页） | 每天 1 次 |
-| `track` | ~14 次（2092 人 ÷ 150/批） | 每小时 |
+| `track` | ~9~12 次（约 1.7 万人 ÷ 1500/批，分层后只跑到期层） | 每小时 |
 
-`get_status_info_by_uids` 实测 200 个 UID 可行，400 个因 URL 过长失败；代码取 **150** 留余量。
+为什么能每次 1500 个一批：`get_status_info_by_uids` 有两个路径，**大小写只差一个字母**——
+
+- `room/v1/Room/...`（大写 R）走 openresty + `x-sec` 网关，**会被 412 风控**，且 `uids[]` 走 URL 查询串，约 200 个就过长。
+- `room/v1/room/...`（小写 r）直达后端 swoole，**不经过网关**，改用 JSON body 传 `uids`，实测 1500 个/批稳定 200（3000 个回 2995、4000 个 500、6000 个 504）。
+
+代码优先走小写路由，失败才逐级降级。体检：`node tools/check-status-route.js`。
 
 ### 定时任务
 
@@ -418,7 +423,8 @@ node web/serve.js        # 刷新页面，下拉里选 data-server
 | 接口 | 风控 | 数量 | 用途 |
 | --- | --- | --- | --- |
 | `room/v1/area/getRoomList` | 无 | ~2000 | **服务器方案**、建主播池 |
-| `room/v1/Room/get_status_info_by_uids` | 无 | 150/批 | **出勤追踪**（带 `live_time`） |
+| `room/v1/room/get_status_info_by_uids`（POST） | 无（不经网关） | **1500/批** | **出勤追踪**（带 `live_time`） |
+| `room/v1/Room/get_status_info_by_uids`（GET） | 412 网关 | 200/批 | 仅作降级备份，正常不调用 |
 | `xlive/web-interface/v1/second/getList` | gaia（需 `w_webid`） | ~710 | 网页版口径 |
 | `room/v1/Room/get_info?room_id=N` | 无 | 单个 | 核实单房间状态 |
 | `room/v1/Room/getRoomBaseInfo` | 无 | 批量 | 按房间号批量查（需 `req_biz=web_room`） |
@@ -427,6 +433,6 @@ node web/serve.js        # 刷新页面，下拉里选 data-server
 - `getRoomList` 的翻页参数是 **`page`**（`page_no` 会被忽略，导致每页重复）。
 - `getRoomList` 无 `live_status` 字段，接口只返回在播房间。
 - 每页 30 条。**翻到空数组不能立即当作到底**：实测第 25 页可能偶发返空，紧接着第 26 页仍有 30 条，真实边界在第 80 页左右。脚本用「连续 3 页空/无新增」(`EMPTY_TOLERANCE`) 才认定结束 —— 早先一遇空页就 break，导致 2092 条只采到 707 条。
-- `get_status_info_by_uids` 的 `uids[]` 参数**上限约 200**，400 个会因 URL 过长（~7.5KB）直接失败。
+- 大写 `Room` 路由的 `uids[]` 走 URL 查询串，**上限约 200**，400 个会因 URL 过长（~7.5KB）直接失败；**小写 `room` 路由用 POST JSON body，1500 个/批实测稳定**。
 - `get_status_info_by_uids` 对未开播的主播也会返回，`live_status=0`、`live_time=0`——这是出勤追踪能判断「下播」的前提。
 - `live_time` 是 **Unix 秒**（不是毫秒），同一场直播内恒定，可直接作为场次主键。

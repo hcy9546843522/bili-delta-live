@@ -1,6 +1,6 @@
 # AGENTS.md — 后续 AI 维护交接
 
-接手本仓库先读本文件，再按需 `grep -n` 局部读源码。**不要全量通读**（`lib/db.js` 1667 行、`web/serve.js` 1132 行、`collect-track.js` 1287 行）。
+接手本仓库先读本文件，再按需 `grep -n` 局部读源码。**不要全量通读**（`lib/db.js` 1722 行、`web/serve.js` 1132 行、`collect-track.js` 1369 行）。
 
 `README.md` 是面向人的文档，但不完全跟随代码演化；**与代码冲突时以代码和本文件为准**。
 
@@ -34,7 +34,7 @@
 ```bash
 # 1) 在 _work 改代码并跑测试（部署仓没有 test/，必须去 _work 测）
 cd "J:/tool/Reasonix Studio WorkArea/_work"
-node --check <改过的文件> && node --test test/*.test.js     # 期望 46 项全过
+node --check <改过的文件> && node --test test/*.test.js     # 期望 57 项全过
 
 # 2) 同步到本仓库（只拷改动过的文件，不要整目录覆盖）
 cp <改过的文件> "J:/py/虚拟环境/项目/bili-delta-live/<同路径>"
@@ -50,7 +50,9 @@ ssh hpt628 'docker restart bili-delta-live'
 ssh hpt628 'md5sum /opt/1panel/apps/bili-delta-live/app/lib/db.js'   # 与本地 md5sum 比对
 ```
 
-> **关于 `BATCH_LIMIT` 的一次历史事故（2026-12-03，已修复）**：当天曾把 `lib/bili.js` 与 `web/schedule.js` 的批量值从 150 降到 75，理由是想把 URL 从 2.6KB 压到 1.3KB。**当天即被实测推翻**——风控按单轮请求总数算，与 URL 长度无关，降到 75 反而让批数从 97 翻倍到 193，直接越过阈值被限流。现已全部改回 **150**。
+> **关于 `BATCH_LIMIT` 的两次历史事故（2026-12-03）**：
+> 1. 当天曾把批量值从 150 降到 75，理由是「把 URL 从 2.6KB 压到 1.3KB」。**当天即被实测推翻**——降小反而让批数 97→193，直接越线被限流，当天改回 150。
+> 2. 同一晚定位到 412 挂在**路由**上（见 5.1），换到小写 `room` 的 POST 后改为 **1500/批**，批数降到 9~12。现在这两个值（1500）是最终态。
 >
 > 教训：`BATCH_LIMIT` 与 `web/schedule.js` 的 `const BATCH` **必须同步改**（前者是后端真实值，后者只用来在确认框里估算批次数和耗时），改一个漏一个会让 UI 少报一半。
 
@@ -62,7 +64,7 @@ ssh hpt628 'md5sum /opt/1panel/apps/bili-delta-live/app/lib/db.js'   # 与本地
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `collect-track.js` | 1287 | **主采集器**。4 种模式：`auto` / `discover` / `track` / `radar`。维护主播池与每场直播起止。 |
+| `collect-track.js` | 1369 | **主采集器**。4 种模式：`auto` / `discover` / `track` / `radar`。维护主播池与每场直播起止。 |
 | `collect-http.js` | — | 早期一次性快照采集，**不在自动链路**，手动可用。 |
 | `collect.js` | — | 浏览器版（opencli 驱动本机 Chrome，需登录态 + `cookie.txt` + wbi 签名）。**服务端不依赖**，服务器开不了浏览器。 |
 
@@ -80,10 +82,10 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `lib/bili.js` | 281 | B 站接口封装。`getRoomList`（分区翻页）、`get_status_info_by_uids`（批量状态，**150/批**）、`get_info`（房间号→UID）、`finger/spi`（取 buvid3/buvid4）。 |
-| `lib/db.js` | 1667 | SQLite 全部读写 + 建表 + 轻量迁移 + **分层采集规划 `planTrackPool`** + 冷却/退避状态。 |
+| `lib/bili.js` | 521 | B 站接口封装。`STATUS_ROUTES` 三级路由降级链（swoole POST 1500/批 → swoole GET 300 → legacy Room GET）、`getRoomList`（分区翻页）、`get_info`（房间号→UID）、`finger/spi`（取 buvid3/buvid4）。 |
+| `lib/db.js` | 1722 | SQLite 全部读写 + 建表 + 轻量迁移 + **分层采集规划 `planTrackPool`** + 冷却/退避状态。 |
 | `lib/logger.js` | 133 | 结构化日志 → `data/logs.jsonl`（上限 **5000 行**）+ 内存环形缓冲（**800 条**，供 `/api/logs`）。 |
-| `lib/schedule.js` | 682 | 定时调度。`spawn` 子进程跑 `collect-track.js`，负责推进 nextAt、捕获 stderr 里的 `[限流]` 并记 warn。 |
+| `lib/schedule.js` | 739 | 定时调度。`spawn` 子进程跑 `collect-track.js`，负责推进 nextAt、捕获 stderr 里的 `[限流]` 并记 warn。 |
 
 ### 前端（零框架原生 JS）
 
@@ -123,14 +125,39 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 
 ## 5. B 站风控铁律（本项目最重要的一节）
 
-### 5.1 `get_status_info_by_uids` 的 412 是接口级滑动窗口
+### 5.1 412 挂在**路由**上，不是按请求量算的（2026-12-03 最终定论）
 
-实测结论（2026-12-03，多轮对照）：
+**这是最容易搞错的一节。早期结论（“接口级滑动窗口、靠静默解除”）是错的，已被推翻。**
 
-- 风控由 openresty / `x-sec` 网关**按接口路径**触发。**换 UA、换出口 IP 都无效**。
-- 同一时刻 `getRoomList` 返回 200 —— **只有 status 接口被封**，扫榜能力不受影响。
-- **封禁靠“静默”自行解除**：实测静默 20 分钟后恢复 200（68ms），且真实在播 uid 复验 `live_status=1` 正常。
-- **元凶不是量太大，而是从不让接口静默**：radar 每 5 分钟一轮、每轮都调 status，把滑动窗口无限续期（曾导致连续 16 小时解不开）。
+同一秒、同出口 IP、同 UA、同一批 UID 打两条只差大小写的路径：
+
+| 请求 | 结果 |
+| --- | --- |
+| `GET /room/v1/**R**oom/get_status_info_by_uids` | **412** · `Server: openresty` · 带 `x-sec-request-id` |
+| `POST /room/v1/**r**oom/get_status_info_by_uids` | **200** · `Server: swoole-http-server` · **无** `x-sec-request-id` |
+
+- 大写 `Room` 走 openresty + `x-sec` 网关，风控规则挂在那层；小写 `room` 直接落到后端 swoole，**不经过网关**。
+- 所以换 UA、带 buvid3/buvid4、换出口 IP、缩小批次全无效 —— 它们都作用在网关层，绕不过路由本身。
+- 「静默 20 分钟后恢复」的旧观察是真的，但那是**网关滑动窗口**的副作用，不是根因；只要还在打大写路由，早晚再撞。
+- 同一时刻 `getRoomList` 与 status 互不影响，扫榜能力从不被封。
+- 早前 radar 每 5 分钟调 status 导致连续 16 小时解不开，是因为持续在打**大写路由**给网关窗口续期；换成小写后这条规律不再适用。
+
+### 5.1.1 因此采集走 `STATUS_ROUTES` 三级降级链
+
+`lib/bili.js` 的 `STATUS_ROUTES`（顺序即优先级）：
+
+1. `swoole` — POST 小写 `room`（主用，BATCH_LIMIT=1500/批）
+2. `swoole-get` — GET 小写 `room`（POST 被挡时的退路，需 ≤ `GET_SAFE_UIDS=300`）
+3. `legacy` — GET 大写 `Room`（老路由，会撞网关，只有前两条都挂才用它）
+
+第一个成功的路由被记住（`activeRouteIdx`），后续批次直接从它开始。
+**只有三条全失败才算真被限流**，才 `armStatusCooldown`。
+
+小写 POST 承载实测：150/300/500/800/900/1500 全 200 且返回条数=请求条数；3000 → 200 但回 2995（缺的 5 个本就没有直播间）；4000 → HTTP 500；6000/18054 → 504。所以 **1500 是留了一半余量的安全上限**。
+
+> ⚠️ 「返回条数少于请求条数」**不是丢数据**：固定 800 个连查 4 次，每次缺的都是同样 3 个 —— 缺失是确定性的（账号无直播间，接口按设计不返回）。历史上因为这个现象把 BATCH 降到 75，当天即被限流打回。不要重犯。
+
+**这是实现细节层面的空子，B 站随时可能给 `room` 也补上网关规则。** 补上后代码会自动降级到 `legacy` + 冷却，是「不崩」不是「没事」。用 `node tools/check-status-route.js` 定期体检（退出码 0 = 主路由可用）。
 
 ### 5.2 因此有冷却机制，改动时必须保留
 
@@ -139,9 +166,12 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 - 全部 status 调用点（track 批次 / discover 补场次 / radar 补状态 / radar 滞后复核）都必须过冷却守卫。**冷却期内一轮请求都不发。**
 - radar 在冷却期**照常扫榜**（不受影响），只是不补状态；此后 `collect_runs` 记 `live=0` 属正常。
 
-### 5.3 `BATCH_LIMIT` 固定 150，不要再“优化”它
+### 5.3 `BATCH_LIMIT` 固定 1500，不要再改
 
-`lib/bili.js` 的注释里有完整实测记录，摘要：
+2026-12-03 切到小写 `room` 路由后，单批上限从 150 提到 **1500**（见 5.1.1 的容量实测）。
+效果：整池 1.7 万人从每次 119 批降到 **9~12 批**，每天 status 请求从约 2270 次降到约 290 次。
+
+保留的历史证据（说明为什么「拆小批次」是错的）：
 
 | 单轮总批数 | 实测结果 |
 | --- | --- |
@@ -149,13 +179,16 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 | 100~119 批（含 warm 层） | 15 轮全 `ok` |
 | **166 批**（降到 75/批 那轮） | **当场被限流** |
 
-**结论：风控按“单轮窗口内的请求总数”算，与 URL 长度无关。** 把每批从 150 降到 75 只会让总批数翻倍（97 → 193），直接越过阈值，收益为零。压总量要靠**批间隔**（`trackBatchDelay`）和**分层**，不是拆小批次。
+**结论：把批次拆小只会让总批数翻倍，收益为零。** 当时那轮 150→75 让批数 97→193 直接越线。
+现在有了 1500/批，压总量的手段变成**批间隔**（`trackBatchDelay`，仍保留 3000ms）和**分层**，不是拆批次。
+
+`BATCH_LIMIT` 与 `web/schedule.js` 的 `const BATCH` 必须同步改，改一个漏一个会让确认框把批数多报/少报。
 
 ### 5.4 其它请求纪律
 
 - 每批之间随机等待；**遇 412/429 立即停止，不重试**（重试就是给窗口续期）。
-- `get_status_info_by_uids` 实测 200 个 UID 可用、400 个因 URL 过长失败，取 150 留余量。
-- 抓取间隔：`discover` 翻页 2000~3500ms 随机；`track` 批间隔默认 **3000ms**（`collect-track.js:35` 与 `lib/schedule.js:43`，可配 500~10000）。⚠️ `--help` 文本写的“默认 1500”是过时描述，**以代码为准**。
+- `get_status_info_by_uids`：大写 GET 路由的 `uids[]` 上限约 200（400 个 URL 过长失败）；**小写 POST 路由用 JSON body，1500 个/批实测正常**（详见 5.1.1）。
+- 抓取间隔：`discover` 翻页 2000~3500ms 随机；`track` 批间隔默认 **3000ms**（`collect-track.js:35` 与 `lib/schedule.js:43`，可配 500~10000）。2026-12-03 已把 `--help` 文本里过时的「默认 1500」一并改成 3000，文本与代码现已一致。
 
 ### 5.5 分层调度（`lib/db.js` 的 `TIERS`）
 
@@ -179,7 +212,7 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 ```bash
 cd "J:/tool/Reasonix Studio WorkArea/_work"
 node --check <改过的文件>          # 语法
-node --test test/*.test.js         # 期望 46 项全过（含 db/logger/schedule 各模块）
+node --test test/*.test.js         # 期望 57 项全过（含 db/logger/schedule 各模块）
 ```
 
 测试用 `node:test` + `node:assert`，零依赖；每个用例自建临时 SQLite 文件并在 `finally` 里删干净。
@@ -211,7 +244,7 @@ SELECT (MAX(started_at)-MIN(started_at))/60 AS span_min, COUNT(*) FROM collect_r
 
 ### 6.3 ❌ 不要用 `requests` 判断 track 是否失败
 
-**这是本会话踩过的坑，务必注意。** `pool_size` 记的是**全池人数**（约 1.7 万），而分层调度每轮**只跑到期的那几层**，所以正常轮次的 `requests` 本来就只有 `ceil(pool/150)` 的六到八成。
+**这是本会话踩过的坑，务必注意。** `pool_size` 记的是**全池人数**（约 1.7 万），而分层调度每轮**只跑到期的那几层**，所以正常轮次的 `requests` 本来就只有 `ceil(到期人数/BATCH_LIMIT)` 的六到八成。
 
 实测健康轮次：`req=92 / 95 / 97 / 116` 全是 `status='ok'`。**拿“比 119 少就是被截断”去判断会全线误报。**
 
@@ -253,7 +286,7 @@ ports: ['7788:7788']
 ## 9. 编码与提交约定
 
 1. **局部精准修改**：只在目标函数内动刀，禁止顺手重构或格式化无关代码。
-2. **先 `grep -n` 定位再改**，不要整文件重写（`db.js` 1667 行，整写必丢逻辑）。
+2. **先 `grep -n` 定位再改**，不要整文件重写（`db.js` 1722 行，整写必丢逻辑）。
 3. 注释写**为什么**，尤其是风控相关的每一个数字背后都有实测记录（见 `lib/bili.js` 头注释、`test/db-cooldown.test.js` 的注释），**不要删掉这些实测记录**。
 4. 提交信息用中文描述性句式，一次只做一件事，例如：
    - `修复采集并发写库的 BUSY_SNAPSHOT：写事务改 BEGIN IMMEDIATE`

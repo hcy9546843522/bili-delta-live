@@ -631,10 +631,16 @@ function buildTrackConfirmText() {
    * 必须与 lib/bili.js 的 BATCH_LIMIT 手动保持一致（浏览器里拿不到后端常量，
    * 也没有构建步骤把这个值注入进来）。否则确认框会把批次数和耗时估错——
    * 用户是在按这个数字决定要不要发这波请求。
+   *
+   * 2026-12-03：150 → 1500，跟着 lib/bili.js 一起改。改一个漏一个会让这个
+   * 确认框把批数多报十倍，用户会以为要发上百个请求而不敢点。
    */
-  const BATCH = 150;
+  const BATCH = 1500;
   const batches = Math.max(1, Math.ceil(pool / BATCH));
-  // 每批之间要等 trackBatchDelay（默认 3000ms），加上单次请求耗时，约 4 秒/批
+  /*
+   * 每批之间要等 trackBatchDelay（默认 3000ms），加上单次请求自身的往返。
+   * 1500 一批的实测往返约 600~700ms（响应体约 1MB），取 1000ms 留余量。
+   */
   const delayMs = Number(($('#track-batch-delay') || {}).value) || 3000;
   const seconds = Math.round((batches * (delayMs + 1000)) / 1000);
 

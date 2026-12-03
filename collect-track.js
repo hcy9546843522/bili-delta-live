@@ -74,7 +74,7 @@ function parseArgs(argv) {
   --mode MODE      auto | discover | track | radar（默认 auto）
   --max-pages N    discover 时最多翻多少页（默认 100）
   --delay MS       翻页间隔毫秒（默认 2000~3500 随机）
-  --batch-delay MS 批量查状态间隔毫秒（默认 1500）
+  --batch-delay MS 批量查状态间隔毫秒（默认 3000）
   --import FILE    把已有 latest.json 里的主播导入池子（不发任何请求）
   --dry-run        只统计不写库
   --full           忽略分层，全量查池中所有主播（排障/补数时用）
@@ -309,6 +309,8 @@ async function discover(database, opts) {
       try {
         status = await bili.fetchStatusByUids(chunk);
         statusRequests++;
+        // 成功即说明接口通了：清零 streak，让 track 下一轮按正常节奏跑
+        if (!opts.dryRun) db.resetStatusCooldownStreak(database);
       } catch (err) {
         if (err.rateLimited) {
           // 限流立刻停：这一步是「顺手补全」，不值得为它冒风控风险。
@@ -541,6 +543,37 @@ async function track(database, opts) {
   let closed = 0;
   let skipped = 0;
   let requests = 0;
+
+  /*
+   * 渐进恢复（2026-12-03）。
+   *
+   * 冷却到期不等于接口已解封 —— 过去只要一到点就直接跑满 96 批，
+   * 结果每一批都在给滑动窗口续期，于是「等 20 分钟 → 撞 412 → 再等 20 分钟」
+   * 循环了 4.5 小时解不开。
+   *
+   * 现在改为：只要 streak>0（说明上一轮撞过 412），本轮就按「恢复模式」跑：
+   *   · 第一批当成探测批。它成功 → 说明真解封了，清零 streak，后续按正常节奏跑完；
+   *     它失败 → armCooldown 会把 streak 推进一格并按指数冷却（40/80/160 分钟），
+   *     本轮立即停，不再继续撞。
+   *   · 批间隔放大到至少 2 倍（不低于 6 秒），把恢复首轮的请求密度压低，
+   *     符合「少量多次、批次间留间隔」的经验（见 B站采集限流问题技术报告）。
+   *
+   * 注意这里**不缩减批数**：换路由后每轮只有 9~12 批，总量早已不是瓶颈，
+   * 缩减批数只会牺牲覆盖率（漏采比慢更糟）。这段恢复模式的逻辑保留着，
+   * 是为了「小写路由哪天也被加上网关规则」时能自动退化成旧行为而不失控。
+   */
+  const recovering = !opts.dryRun && db.readStatusCooldownStreak(database) > 0;
+  const batchDelay = recovering
+    ? Math.max(Math.floor(opts.batchDelay * 2), 6000)
+    : opts.batchDelay;
+  let streakCleared = !recovering;
+  if (recovering) {
+    log(
+      opts,
+      `  [track] 恢复模式：上一轮撞过 412，批间隔放大到 ${batchDelay}ms，` +
+        `第一批成功后恢复正常节奏`
+    );
+  }
   // track 刷池时也可能撞见从没见过的人（discover 漏掉的），要如实计数。
   // 之前这里没有这个变量，upsertStreamer 的返回值被直接丢弃，
   // 导致前端永远显示「新增 0 人」——那不是没发现新人，是根本没统计。
@@ -557,10 +590,23 @@ async function track(database, opts) {
     try {
       status = await bili.fetchStatusByUids(chunk);
       requests++;
+      /*
+       * 恢复模式下第一批就成功了 → 接口确实解封。
+       * 立刻清零 streak，让本轮剩余批次按正常间隔跑完；
+       * 若不清零，下一次偶发 412 会直接按上一轮的高 streak 冷却几个小时。
+       */
+      if (recovering && !streakCleared) {
+        db.resetStatusCooldownStreak(database);
+        streakCleared = true;
+        log(opts, '  [track] 探测批成功，接口已恢复，恢复正常节奏');
+      }
     } catch (err) {
       if (err.rateLimited) {
         // 同 discover：quiet 模式下 log() 会静默，必须走 stderr 留下证据
-        console.error(`[限流] 第 ${batchNo} 批被限流，停止。已完成 ${batchNo - 1}/${totalBatches} 批。`);
+        console.error(
+          `[限流] 第 ${batchNo} 批被限流，停止。已完成 ${batchNo - 1}/${totalBatches} 批。` +
+            (recovering ? '（恢复模式探测失败，冷却将按指数延长）' : '')
+        );
         armCooldown(database, opts, `track 第 ${batchNo} 批`);
         rateLimited = true;
         rateLimitStopAt = i; // 记住断点，供下面的游标推进
@@ -642,7 +688,7 @@ async function track(database, opts) {
     });
 
     if (i + bili.BATCH_LIMIT < rotated.length) {
-      await bili.sleep(opts.batchDelay);
+      await bili.sleep(batchDelay);
     }
   }
 
@@ -809,10 +855,11 @@ function applyLiveStatus(database, uids, statusMap, { t, dryRun, refreshProfile 
  *     场次需要的 live_time，必须再调一次 get_status_info_by_uids。
  *   · page_size 上限是 50：传 100 只会返回 20 条（参数被截断）。所以固定 50。
  *
- * 成本模型：每轮 = radarPages 次榜单请求 + ceil(命中人数/150) 次状态请求。
+ * 成本模型：每轮 = radarPages 次榜单请求 + ceil(命中人数/BATCH_LIMIT) 次状态请求。
  * 第 1 页覆盖最近约 1~3 分钟的开播，第 2 页到 5 分钟左右。默认 2 页，
  * 每 5 分钟一轮 → 每天约 288×2=576 次榜单请求，加上少量状态请求。
- * 对比热层 track 每小时 33 批的突发，radar 是更平缓的涓流。
+ * （命中人数通常几十个，一批就够；对比热层 track 每轮 9~12 批的突发，
+ * radar 是更平缓的涓流。）
  *
  * 只处理「确认在播」的人，**绝不因为没看到就关闭场次**：radar 只看得到榜上
  * 前几页的人，没看到某人不代表他下播了。收尾一律交给 track，否则会误关。
@@ -923,6 +970,12 @@ async function radar(database, opts) {
   try {
     status = await bili.fetchStatusByUids(targets);
     requests++;
+    /*
+     * 查询成功 = 接口通了。清零 streak，让 track 下一轮按正常节奏跑
+     * 而不是误判成「恢复模式」。只清 streak，不动冷却截止时间——
+     * 若另一进程刚把冷却推到未来，那个时间必须保留。
+     */
+    if (!opts.dryRun) db.resetStatusCooldownStreak(database);
   } catch (err) {
     if (err.rateLimited) {
       console.error('[限流] radar 状态查询被限流，本轮放弃。');
@@ -980,6 +1033,12 @@ async function radar(database, opts) {
   const auditMaxAge = Math.max(5, Number(opts.staleAuditMinutes) || 20) * 60;
   const stale = db.planStaleAudit(database, t, {
     maxAgeSec: auditMaxAge,
+    /*
+     * 这里跟着 BATCH_LIMIT 走是**安全**的，不是偷懒：复核是「主动点名查」的
+     * 单个请求，limit 从 150 提到 1500 并不会让请求数变化（都是 1 个），
+     * 只是每次多覆盖一些人。当前库内 ended=0 约 970 条，一轮就能清干净，
+     * 反而比原来分 7 轮清理更快脱离僵尸状态。
+     */
     limit: bili.BATCH_LIMIT,
   });
 
@@ -1159,11 +1218,28 @@ async function radar(database, opts) {
     if (opts.mode === 'radar') {
       log(opts, '▶ radar：按开播时间扫榜，为池内复播者补落场次');
       const r = await radar(database, opts);
-      log(
-        opts,
-        `  完成：扫 ${r.scanned} 个房间，池内 ${r.known}，在播 ${r.live}，` +
-          `新场次 ${r.newSessions}，${r.requests} 次请求，停止原因 ${r.stopReason || '—'}\n`
-      );
+      /*
+       * 冷却跳过时不能写「完成」。
+       *
+       * 2026-12-03 的盲区：radar 在冷却期只扫榜、一个状态都不补，
+       * live/newSessions 全是 0，但 rateLimited=false 且 known>0，
+       * 于是这里记成 ok、日志写「radar 完成」。看日志的人以为一切正常，
+       * 实际已经几小时没落任何场次（房间明细里最新的开播时间停在 80 分钟前）。
+       * 现在用 cooldownUntil 显式区分，并给出可读的原因。
+       */
+      if (r.cooldownUntil) {
+        log(
+          opts,
+          `  跳过：status 接口冷却中（至 ${new Date(r.cooldownUntil * 1000).toLocaleString('zh-CN')}），` +
+            `只扫了 ${r.scanned} 个房间，未补状态、未落场次\n`
+        );
+      } else {
+        log(
+          opts,
+          `  完成：扫 ${r.scanned} 个房间，池内 ${r.known}，在播 ${r.live}，` +
+            `新场次 ${r.newSessions}，${r.requests} 次请求，停止原因 ${r.stopReason || '—'}\n`
+        );
+      }
       result.pool = r.known;
       result.live = r.live;
       result.newSessions = r.newSessions;
@@ -1171,9 +1247,12 @@ async function radar(database, opts) {
       result.skipped = r.skipped;
       result.requests += r.requests;
       if (r.rateLimited) status = 'rate-limited';
+      // 因 status 接口冷却而只扫榜：单独标记，别混进 ok 让日志和趋势图看不出问题
+      else if (r.cooldownUntil) status = 'cooldown';
       // 扫了一轮但榜上前几页没有池内的人：这是完全正常的（池子只有几千人，
       // 而全站每分钟开播几百个）。标记 idle，别让它污染趋势图。
       else if (r.known === 0) status = 'idle';
+      if (r.cooldownUntil) result.cooldownUntil = r.cooldownUntil;
     }
 
     if (opts.mode === 'auto' || opts.mode === 'discover') {
@@ -1215,11 +1294,14 @@ async function radar(database, opts) {
       result.newStreamers += t.newStreamers || 0;
       result.requests += t.requests;
       if (t.rateLimited) status = 'rate-limited';
+      // 因 status 接口冷却而整轮跳过：单独标记 cooldown。之前它落到下面
+      // 的 idle 分支，日志和趋势图都看不出「是风控挡住的」而不是「没有到期层」。
+      else if (t.cooldownUntil) status = 'cooldown';
       // 空转（没有到期的层）不算一次有效采集：标记 idle，
       // 让趋势图（只取 status='ok'）跳过这个点。auto 模式下若 discover
       // 真的跑过，则保持 ok——那次确实干了活。
       else if (t.idle && opts.mode === 'track') status = 'idle';
-      // 因 status 接口冷却而整轮跳过：也要留下 cooldownUntil，
+      // 冷却跳过的 run 也要留下 cooldownUntil，
       // 否则页面只会看到「查了 0 人」，误以为采集正常但池子空了。
       if (t.cooldownUntil) result.cooldownUntil = t.cooldownUntil;
     }
