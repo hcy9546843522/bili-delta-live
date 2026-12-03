@@ -582,40 +582,34 @@ async function track(database, opts) {
   // 被限流打断时停在 rotated 的哪个下标（-1 表示跑完了）
   let rateLimitStopAt = -1;
 
-  for (let i = 0; i < rotated.length; i += bili.BATCH_LIMIT) {
-    const chunk = rotated.slice(i, i + bili.BATCH_LIMIT);
-    const batchNo = Math.floor(i / bili.BATCH_LIMIT) + 1;
+  /*
+   * 批次覆盖率（2026-12-04）。
+   *
+   * 起因：空响应窗口（见 lib/bili.js 的 EMPTY_RETRY_DELAYS）会让整批 1500 人
+   * 一个都查不到，但这一轮仍然记 'ok'。实测 12-04 的 8 轮 track 平均只有 67.6%
+   * 的批次真正落了库，从 collect_runs 的 status 完全看不出来。
+   * 现在把「应跑几批 / 真正成功几批」一起落库，半残轮次能被 SQL 直接筛出来。
+   */
+  let batchesOk = 0;
+  /*
+   * 空响应三档退避都用尽仍未取到的批次，推迟到整轮末尾补采。
+   *
+   * 为什么必须补：空响应是按「累计 UID 查询量」算的短窗口（实测十几秒到一分钟），
+   * 跳过不补的话，被丢掉的永远是队列尾部 —— 也就是冷层/冰层那些本来就不常刷的
+   * 主播，他们的场次结束时间会越来越粗，而且没有任何告警。
+   * 一轮跑完时已过去数分钟，窗口必然结束，此时补采成功率接近 100%。
+   */
+  const pendingBatches = [];
+  // 补采成功的批次数（只用于末尾那条汇总日志；覆盖率用 batchesOk 口径）
+  let replenished = 0;
 
-    let status;
-    try {
-      status = await bili.fetchStatusByUids(chunk);
-      requests++;
-      /*
-       * 恢复模式下第一批就成功了 → 接口确实解封。
-       * 立刻清零 streak，让本轮剩余批次按正常间隔跑完；
-       * 若不清零，下一次偶发 412 会直接按上一轮的高 streak 冷却几个小时。
-       */
-      if (recovering && !streakCleared) {
-        db.resetStatusCooldownStreak(database);
-        streakCleared = true;
-        log(opts, '  [track] 探测批成功，接口已恢复，恢复正常节奏');
-      }
-    } catch (err) {
-      if (err.rateLimited) {
-        // 同 discover：quiet 模式下 log() 会静默，必须走 stderr 留下证据
-        console.error(
-          `[限流] 第 ${batchNo} 批被限流，停止。已完成 ${batchNo - 1}/${totalBatches} 批。` +
-            (recovering ? '（恢复模式探测失败，冷却将按指数延长）' : '')
-        );
-        armCooldown(database, opts, `track 第 ${batchNo} 批`);
-        rateLimited = true;
-        rateLimitStopAt = i; // 记住断点，供下面的游标推进
-        break;
-      }
-      console.warn(`[警告] 第 ${batchNo} 批失败：${err.message}`);
-      continue;
-    }
-
+  /*
+   * 把一批 status 结果落库。
+   *
+   * 抽成闭包是为了让「整轮末尾的补采」复用同一段逻辑 —— 两份落库代码必然
+   * 会漂移（discover 当年就是因为另写一份而漏掉场次落库）。
+   */
+  const applyBatch = (chunk, status) => {
     const t = now();
 
     // 每批一个短事务；同样用 IMMEDIATE，避免与 radar 并发时提交阶段快照冲突
@@ -673,6 +667,71 @@ async function track(database, opts) {
       if (!opts.dryRun) database.exec('ROLLBACK');
       throw err;
     }
+  };
+
+  for (let i = 0; i < rotated.length; i += bili.BATCH_LIMIT) {
+    const chunk = rotated.slice(i, i + bili.BATCH_LIMIT);
+    const batchNo = Math.floor(i / bili.BATCH_LIMIT) + 1;
+
+    let status;
+    try {
+      status = await bili.fetchStatusByUids(chunk);
+      requests++;
+      batchesOk++;
+      /*
+       * 恢复模式下第一批就成功了 → 接口确实解封。
+       * 立刻清零 streak，让本轮剩余批次按正常间隔跑完；
+       * 若不清零，下一次偶发 412 会直接按上一轮的高 streak 冷却几个小时。
+       */
+      if (recovering && !streakCleared) {
+        db.resetStatusCooldownStreak(database);
+        streakCleared = true;
+        log(opts, '  [track] 探测批成功，接口已恢复，恢复正常节奏');
+      }
+    } catch (err) {
+      if (err.rateLimited) {
+        // 同 discover：quiet 模式下 log() 会静默，必须走 stderr 留下证据
+        console.error(
+          `[限流] 第 ${batchNo} 批被限流，停止。已完成 ${batchNo - 1}/${totalBatches} 批。` +
+            (recovering ? '（恢复模式探测失败，冷却将按指数延长）' : '')
+        );
+        armCooldown(database, opts, `track 第 ${batchNo} 批`);
+        rateLimited = true;
+        rateLimitStopAt = i; // 记住断点，供下面的游标推进
+        break;
+      }
+      if (err.emptyResponse) {
+        // 不在这里硬撞：bili 内部已按 1.2s→5s→15s 退避过三档，仍然为空说明
+        // 这一批整个落在窗口里。推迟到整轮末尾补采，那时窗口早就过去了。
+        //
+        // 这里**故意用 log() 而不是 console.warn**：调度器会把 stderr 里的
+        // [警告] 抓成一条 warn 记进日志（见 lib/schedule.js 的 warnLines），
+        // 若这里就 console.warn，补采成功也会留下「track 有 N 条警告」——
+        // 2026-12-04 用户抱怨的「一直频繁刷警告」正是这种虚惊。
+        // 只有补采最后仍没取到，才是真漏采，才值得告警（见下方补采段）。
+        log(opts, `  [track] 批 ${batchNo} 空响应，已推迟到本轮末尾补采`);
+        pendingBatches.push({ chunk, batchNo, reason: 'empty' });
+        continue;
+      }
+      if (err.networkError) {
+        /*
+         * 网络层瞬时错误（2026-12-04 上线验证时实测到）。
+         *
+         * 容器刚重启，13 批里 3 批 fetch failed，一分钟后同接口立刻恢复 200。
+         * 旧代码在这里直接 continue 丢掉，那 3 批（约 4500 人）整轮没采到，
+         * 覆盖率掉到 76.9%，而日志里只有三行看不出后果的「批失败」。
+         *
+         * 与空响应同样处理：推迟到末尾补采，成功就打 info，失败才告警。
+         */
+        log(opts, `  [track] 批 ${batchNo} 网络抖动（${err.message}），已推迟到本轮末尾补采`);
+        pendingBatches.push({ chunk, batchNo, reason: 'network' });
+        continue;
+      }
+      console.warn(`[警告] 第 ${batchNo} 批失败：${err.message}`);
+      continue;
+    }
+
+    applyBatch(chunk, status);
 
     log(opts, `  [track] 批 ${batchNo}/${totalBatches}：在播 ${live}，新场次 ${newSessions}，收尾 ${closed}`);
 
@@ -689,6 +748,56 @@ async function track(database, opts) {
 
     if (i + bili.BATCH_LIMIT < rotated.length) {
       await bili.sleep(batchDelay);
+    }
+  }
+
+  /*
+   * 补采：把主循环里因空响应窗口而没取到的批次再查一遍。
+   *
+   * 时机就是这里 —— 一轮 10 批 × 3 秒间隔跑完至少 30 秒，加上窗口期的退避和
+   * 后续批次，通常已经过去几分钟，远超实测的窗口长度。
+   *
+   * 补采失败不再无限重试：记进 batchesOk 之外的差额（batches_total - batchesOk），
+   * 覆盖率会自动体现。真被限流则照常 armCooldown 并停止补采。
+   */
+  if (pendingBatches.length && !rateLimited) {
+    log(
+      opts,
+      `  [track] 补采 ${pendingBatches.length} 个空响应批次（第 ${pendingBatches
+        .map((p) => p.batchNo)
+        .join('/')} 批）`
+    );
+    for (const { chunk, batchNo } of pendingBatches) {
+      await bili.sleep(batchDelay);
+      let status;
+      try {
+        status = await bili.fetchStatusByUids(chunk);
+        requests++;
+        batchesOk++;
+        replenished++;
+      } catch (err) {
+        if (err.rateLimited) {
+          console.error(`[限流] 补采第 ${batchNo} 批被限流，停止补采。`);
+          armCooldown(database, opts, `track 补采第 ${batchNo} 批`);
+          rateLimited = true;
+          break;
+        }
+        console.warn(`[警告] 补采第 ${batchNo} 批仍失败：${err.message}`);
+        continue;
+      }
+      applyBatch(chunk, status);
+      log(opts, `  [track] 补采批 ${batchNo} 完成：在播 ${live}，新场次 ${newSessions}，收尾 ${closed}`);
+    }
+    const lost = pendingBatches.length - replenished;
+    if (lost > 0) {
+      // 补采也失败 = 这一轮真正永久漏掉的人。必须让运维在日志里一眼看到，
+      // 不能只留在 collect_runs 的 batches_ok 差额里等别人去查。
+      console.warn(
+        `[警告] 补采完成 ${replenished}/${pendingBatches.length} 批，` +
+          `仍有 ${lost} 批未取到（约 ${lost * bili.BATCH_LIMIT} 人本轮状态未刷新）`
+      );
+    } else {
+      log(opts, `  [track] 补采全部成功（${replenished}/${pendingBatches.length} 批）`);
     }
   }
 
@@ -757,6 +866,11 @@ async function track(database, opts) {
     requests,
     skipped,
     rateLimited,
+    // 覆盖率口径：应跑几批 / 真正成功落库几批（补采成功的也计入）。
+    // 差额 = 这一轮永久漏采的人数（每批约 1500），写进 collect_runs 才能被 SQL 看见。
+    batchesTotal: totalBatches,
+    batchesOk,
+    pendingCount: pendingBatches.length,
   };
 }
 
@@ -1287,6 +1401,9 @@ async function radar(database, opts) {
         newSessions: t.newSessions,
         closed: t.closed,
         skipped: t.skipped,
+        // 覆盖率口径只有 track 有：discover/radar 的「批」含义不同，不混算。
+        batchesTotal: t.batchesTotal,
+        batchesOk: t.batchesOk,
       });
       // 用 += 而不是写进 Object.assign：auto 模式下 discover 已经算过新增，
       // 若在这里直接赋值会把 discover 的成果覆盖成 track 的 0（实测会从
@@ -1320,7 +1437,8 @@ async function radar(database, opts) {
       const upd = database.prepare(
         `UPDATE collect_runs
             SET finished_at = ?, pool_size = ?, live_count = ?,
-                new_streamers = ?, new_sessions = ?, requests = ?, status = ?
+                new_streamers = ?, new_sessions = ?, requests = ?, status = ?,
+                batches_total = ?, batches_ok = ?
           WHERE id = ?`
       );
       let saved = false;
@@ -1334,6 +1452,9 @@ async function radar(database, opts) {
             result.newSessions,
             result.requests,
             status,
+            // 只有 track 会填这两个；其它模式（无 track）写 NULL，表示「不适用」而非「0%」
+            result.batchesTotal ?? null,
+            result.batchesOk ?? null,
             runId
           );
           saved = true;

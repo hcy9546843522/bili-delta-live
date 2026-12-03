@@ -201,6 +201,52 @@ node collect-track.js --full                   # 忽略分层全量查（排障/
 
 `radar` 每 5 分钟扫分区榜前 2 页（每页 50 条，50 是接口上限），**成本恒定约 2~4 个请求，与池子规模无关** —— 它靠“按开播时间排序，新开播必在第 1 页”来兜住复播，所以冰层不需要高频。
 
+### 5.6 空响应：第二种风控形态（2026-12-04 定位）
+
+**这是 412 之外新出现的一类拦截，日志表现为 `路由 swoole 返回空响应（HTTP 200 但 data 为空）`。**
+它不是报错，是**假成功**：HTTP 200 + `code:0` + `data:{}`，一个 UID 都不给。
+
+**成因（线上实测，不是猜的）**：按「累计 UID 查询量」算的短窗口。
+同一天连续打 12 批 × 1500 / 间隔 3s：
+
+| 批次 | 结果 |
+| --- | --- |
+| 1~6 | `n=1499/1500/1500/1499/1500/1494` ✅ |
+| 7~11 | `n=0 0 0 0 0` ❌ |
+| 12 | `n=1474` ✅ 自己恢复 |
+
+- 窗口量级 **十几秒到一分钟**，与路由、UA、buvid、批大小都无关（换小批 100~500 仍会空）。
+- 所以 `radar`（每轮 2~4 批 × 50 人）几乎从不触发，只有 `track`（一轮 10 批 × 1500）会踩进去。
+- **412 是硬拦（明确拒绝），空响应是软拦（让你自己把数据采错）**，后者更隐蔽。
+
+**代码怎么应对（改动必须保留）**：
+
+1. `lib/bili.js` 的 `EMPTY_RETRY_DELAYS = [1200, 5000, 15000]`：原地**分级退避重试同一批**，累计约 21 秒，正好横跨窗口。不要改回「等 1.2 秒重试一次」——实测那几乎必然还是空，白白多打请求。
+2. **空响应不降级到 `legacy` 大写路由**（`queryWithFallback` 里 `switchable` 不再包含 `emptyResponse`）。降级去撞 openresty 网关只会给风控窗口续期，比什么都不做更糟。降级只留给「路由本身坏了」（412 / nonJson / 404·405·406·500·502·503·504）。
+3. 三档都空 → 抛 `err.emptyResponse`，`collect-track.js` 把它**登记进 `pendingBatches`，整轮末尾补采**。补采时窗口早已过去，成功率接近 100%。
+   - **必须补，不能只是跳过**：空响应按累计量算，跳过不补丢掉的永远是队列尾部（冷层/冰层），这些人的场次结束时间会越来越粗且无告警。
+4. **网络层瞬时错误（`err.networkError`）同样进 `pendingBatches`补采**。2026-12-04 上线验证时实测：容器刚重启，13 批里 3 批 `fetch failed`，一分钟后同接口立刻恢复 200；旧代码直接 `continue` 丢掉那 3 批（约 4500 人），覆盖率掉到 76.9%，日志里只有三行看不出后果的「批失败」。
+   - 注意 `requestJson` 里网络错误**不参与路由降级**（`switchable` 不含 `networkError`）：换路由没用，还会把故障放大成三倍请求。
+5. 主循环里空响应/网络抖动的日志**故意用 `log()` 而非 `console.warn`**：`lib/schedule.js` 会把 stderr 的 `[警告]` 抓成一条 warn 记进 `logs.jsonl`，若这里就 warn，补采成功也会留下「track 有 N 条警告」的虚惊（12-04 用户抱怨的刷屏就是这个）。只有**补采仍失败**才 `console.warn`，那才是真漏采。
+
+**验收口径变了（重要）**：`collect_runs` 新增 `batches_total` / `batches_ok` 两列。
+
+```sql
+-- 覆盖率低于 100% 的轮次（补采失败 = 真漏采，每批约 1500 人）
+SELECT datetime(started_at,'unixepoch','+8 hours') t, mode, status, batches_ok, batches_total,
+       ROUND(100.0*batches_ok/NULLIF(batches_total,0),1) AS pct
+  FROM collect_runs
+ WHERE batches_total IS NOT NULL AND batches_ok < batches_total
+   AND started_at > strftime('%s','now') - 3*86400
+ ORDER BY started_at DESC;
+```
+
+- 老数据这两列是 `NULL`（没伪造历史覆盖率），只有 2026-12-04 之后才有值。
+- `status='ok'` 且 `batches_ok < batches_total` = **半残轮次**：这轮完整跑完了没被限流，但有批永久没采到。**看板上的 `ok` 不再等于「全员都查了」。**
+- 补采全部成功时 `batches_ok == batches_total`，覆盖率 100%，`status` 记 `ok` 是正确的。
+
+> 风险判断：空响应出现意味着「小写 `room` 不经网关」这个空子正在被填。下一档大概率是窗口变长、或给小写路由也挂规则。真挂上后 `STATUS_ROUTES` 三级会全失效 → 自动 `legacy` + 冷却，是「不崩」不是「没事」。
+
 ---
 
 ## 6. 测试与验收
